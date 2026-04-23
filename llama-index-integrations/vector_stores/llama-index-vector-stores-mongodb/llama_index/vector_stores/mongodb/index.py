@@ -13,22 +13,42 @@ from pymongo.operations import SearchIndexModel
 logger = logging.getLogger(__file__)
 
 
+#: Voyage models supported by MongoDB auto-embedding vector search indexes.
+MODELS_SUPPORTING_AUTO_EMBED = (
+    "voyage-4",
+    "voyage-4-large",
+    "voyage-4-lite",
+    "voyage-code-3",
+)
+
+
 def _vector_search_index_definition(
     dimensions: int,
     path: str,
-    similarity: str,
+    similarity: Optional[str],
     filters: Optional[List[str]] = None,
+    auto_embedding_model: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     # https://www.mongodb.com/docs/atlas/atlas-vector-search/vector-search-type/
-    fields = [
-        {
-            "numDimensions": dimensions,
-            "path": path,
-            "similarity": similarity,
-            "type": "vector",
-        },
-    ]
+    if auto_embedding_model is not None:
+        fields: List[Dict[str, Any]] = [
+            {
+                "type": "autoEmbed",
+                "path": path,
+                "model": auto_embedding_model,
+                "modality": "text",
+            },
+        ]
+    else:
+        fields = [
+            {
+                "numDimensions": dimensions,
+                "path": path,
+                "similarity": similarity,
+                "type": "vector",
+            },
+        ]
     if filters:
         for field in filters:
             fields.append({"type": "filter", "path": field})
@@ -42,10 +62,11 @@ def create_vector_search_index(
     index_name: str,
     dimensions: int,
     path: str,
-    similarity: str,
+    similarity: Optional[str],
     filters: Optional[List[str]] = None,
     *,
     wait_until_complete: Optional[float] = None,
+    auto_embedding_model: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -54,12 +75,19 @@ def create_vector_search_index(
     Args:
         collection (Collection): MongoDB Collection
         index_name (str): Name of Index
-        dimensions (int): Number of dimensions in embedding
-        path (str): field with vector embedding
-        similarity (str): The similarity score used for the index
+        dimensions (int): Number of dimensions in embedding. Pass ``-1`` when
+            ``auto_embedding_model`` is set (dimensions are governed by the server-side model).
+        path (str): field with vector embedding. When ``auto_embedding_model`` is set,
+            this should be the raw-text field instead.
+        similarity (Optional[str]): The similarity score used for the index. Pass ``None``
+            when ``auto_embedding_model`` is set.
         filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
         wait_until_complete (Optional[float]): If provided, number of seconds to wait
             until search index is ready.
+        auto_embedding_model (Optional[str]): When set, creates an auto-embedding
+            (``type: "autoEmbed"``) field instead of a classic ``vector`` field. The value
+            is the Voyage model name (e.g. ``"voyage-4"``); embeddings are generated and
+            maintained server-side. See ``MODELS_SUPPORTING_AUTO_EMBED``.
         kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
     """
@@ -72,6 +100,7 @@ def create_vector_search_index(
                 path=path,
                 similarity=similarity,
                 filters=filters,
+                auto_embedding_model=auto_embedding_model,
                 **kwargs,
             ),
             name=index_name,
@@ -128,10 +157,11 @@ def update_vector_search_index(
     index_name: str,
     dimensions: int,
     path: str,
-    similarity: str,
+    similarity: Optional[str],
     filters: Optional[List[str]] = None,
     *,
     wait_until_complete: Optional[float] = None,
+    auto_embedding_model: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -142,12 +172,18 @@ def update_vector_search_index(
     Args:
         collection (Collection): MongoDB Collection
         index_name (str): Name of Index
-        dimensions (int): Number of dimensions in embedding
-        path (str): field with vector embedding
-        similarity (str): The similarity score used for the index.
+        dimensions (int): Number of dimensions in embedding. Pass ``-1`` when
+            ``auto_embedding_model`` is set.
+        path (str): field with vector embedding. When ``auto_embedding_model`` is set,
+            this should be the raw-text field instead.
+        similarity (Optional[str]): The similarity score used for the index. Pass ``None``
+            when ``auto_embedding_model`` is set.
         filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
         wait_until_complete (Optional[float]): If provided, number of seconds to wait
             until search index is ready.
+        auto_embedding_model (Optional[str]): When set, updates the index definition to
+            use an auto-embedding (``type: "autoEmbed"``) field. The value is the Voyage
+            model name (e.g. ``"voyage-4"``).
         kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
     """
@@ -161,6 +197,7 @@ def update_vector_search_index(
             path=path,
             similarity=similarity,
             filters=filters,
+            auto_embedding_model=auto_embedding_model,
             **kwargs,
         ),
     )
@@ -269,10 +306,11 @@ async def acreate_vector_search_index(
     index_name: str,
     dimensions: int,
     path: str,
-    similarity: str,
+    similarity: Optional[str],
     filters: Optional[List[str]] = None,
     *,
     wait_until_complete: Optional[float] = None,
+    auto_embedding_model: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -281,12 +319,17 @@ async def acreate_vector_search_index(
     Args:
         collection (AsyncCollection): MongoDB Collection
         index_name (str): Name of Index
-        dimensions (int): Number of dimensions in embedding
-        path (str): field with vector embedding
-        similarity (str): The similarity score used for the index
+        dimensions (int): Number of dimensions in embedding. Pass ``-1`` when
+            ``auto_embedding_model`` is set.
+        path (str): field with vector embedding. When ``auto_embedding_model`` is set,
+            this should be the raw-text field instead.
+        similarity (Optional[str]): The similarity score used for the index. Pass ``None``
+            when ``auto_embedding_model`` is set.
         filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
         wait_until_complete (Optional[float]): If provided, number of seconds to wait
             until search index is ready.
+        auto_embedding_model (Optional[str]): When set, creates an auto-embedding
+            (``type: "autoEmbed"``) field instead of a classic ``vector`` field.
         kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
     """
@@ -299,6 +342,7 @@ async def acreate_vector_search_index(
                 path=path,
                 similarity=similarity,
                 filters=filters,
+                auto_embedding_model=auto_embedding_model,
                 **kwargs,
             ),
             name=index_name,
@@ -366,10 +410,11 @@ async def aupdate_vector_search_index(
     index_name: str,
     dimensions: int,
     path: str,
-    similarity: str,
+    similarity: Optional[str],
     filters: Optional[List[str]] = None,
     *,
     wait_until_complete: Optional[float] = None,
+    auto_embedding_model: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -380,12 +425,17 @@ async def aupdate_vector_search_index(
     Args:
         collection (AsyncCollection): MongoDB Collection
         index_name (str): Name of Index
-        dimensions (int): Number of dimensions in embedding
-        path (str): field with vector embedding
-        similarity (str): The similarity score used for the index.
+        dimensions (int): Number of dimensions in embedding. Pass ``-1`` when
+            ``auto_embedding_model`` is set.
+        path (str): field with vector embedding. When ``auto_embedding_model`` is set,
+            this should be the raw-text field instead.
+        similarity (Optional[str]): The similarity score used for the index. Pass ``None``
+            when ``auto_embedding_model`` is set.
         filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
         wait_until_complete (Optional[float]): If provided, number of seconds to wait
             until search index is ready.
+        auto_embedding_model (Optional[str]): When set, updates the index definition to
+            use an auto-embedding (``type: "autoEmbed"``) field.
         kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
     """
@@ -399,6 +449,7 @@ async def aupdate_vector_search_index(
             path=path,
             similarity=similarity,
             filters=filters,
+            auto_embedding_model=auto_embedding_model,
             **kwargs,
         ),
     )

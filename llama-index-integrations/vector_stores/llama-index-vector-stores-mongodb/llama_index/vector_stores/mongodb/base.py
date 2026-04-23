@@ -24,6 +24,7 @@ from llama_index.core.vector_stores.utils import (
     node_to_metadata_dict,
 )
 from llama_index.vector_stores.mongodb.pipelines import (
+    autoembedding_vector_search_stage,
     combine_pipelines,
     filters_to_mql,
     final_hybrid_stage,
@@ -135,6 +136,9 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
     _oversampling_factor: int = PrivateAttr()
     _metadata_delete_index_name: str = PrivateAttr()
     _metadata_index_created: bool = PrivateAttr(default=False)
+    _auto_embedding_model: Optional[str] = PrivateAttr(default=None)
+    _query_model: Optional[str] = PrivateAttr(default=None)
+    _is_autoembedding: bool = PrivateAttr(default=False)
 
     def __init__(
         self,
@@ -153,6 +157,8 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         index_name: str = None,
         insert_kwargs: Optional[Dict] = None,
         oversampling_factor: int = 10,
+        auto_embedding_model: Optional[str] = None,
+        query_model: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -178,6 +184,15 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
                 'ef' determines the number of nearest neighbor candidates to consider during the search phase.
                 A higher value leads to more accuracy, but is slower. Default = 10
             index_name: DEPRECATED: Please use vector_index_name.
+            auto_embedding_model: Voyage model name (e.g. "voyage-4") enabling
+                MongoDB server-side auto-embedding. When set, client-side embeddings
+                on nodes are ignored during ingestion (the indexed field stores raw text)
+                and ``VectorStoreQuery.query_str`` is used at query time instead of
+                ``VectorStoreQuery.query_embedding``. The associated vector search index
+                must have been created with ``auto_embedding_model`` set to the same
+                (or a compatible) model.
+            query_model: Optional per-query Voyage model override for auto-embed
+                search. Defaults to ``auto_embedding_model`` when not provided.
 
         """
         super().__init__()
@@ -239,6 +254,11 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self._metadata_delete_index_name = metadata_delete_index_name
         self._metadata_index_created = False
 
+        self._is_autoembedding = auto_embedding_model is not None
+        if self._is_autoembedding:
+            self._auto_embedding_model = auto_embedding_model
+            self._query_model = query_model or auto_embedding_model
+
         # Check if collection exists using a method that works with restricted permissions
         self._ensure_collection_exists(db_name, collection_name)
 
@@ -294,11 +314,19 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
             metadata = node_to_metadata_dict(
                 node, remove_text=True, flat_metadata=self.flat_metadata
             )
+            text = node.get_content(metadata_mode=MetadataMode.NONE) or ""
+
+            if self._is_autoembedding:
+                # Server-side auto-embedding: the indexed field stores raw text,
+                # which MongoDB embeds on ingest. Any embedding on the node is ignored.
+                embedding_value: Any = text
+            else:
+                embedding_value = node.get_embedding()
 
             entry = {
                 self._id_key: node.node_id,
-                self._embedding_key: node.get_embedding(),
-                self._text_key: node.get_content(metadata_mode=MetadataMode.NONE) or "",
+                self._embedding_key: embedding_value,
+                self._text_key: text,
                 self._metadata_key: metadata,
             }
             data_to_insert.append(entry)
@@ -422,22 +450,41 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         dense_top_k = query.similarity_top_k
 
         if query.mode == VectorStoreQueryMode.DEFAULT:
-            if not query.query_embedding:
-                raise ValueError("query_embedding in VectorStoreQueryMode.DEFAULT")
             # Atlas Vector Search, potentially with filter
             logger.debug(f"Running {query.mode} mode query pipeline")
             filter = filters_to_mql(query.filters, metadata_key=self._metadata_key)
-            pipeline = [
-                vector_search_stage(
-                    query_vector=query.query_embedding,
-                    search_field=self._embedding_key,
-                    index_name=self._vector_index_name,
-                    limit=dense_top_k,
-                    filter=filter,
-                    oversampling_factor=self._oversampling_factor,
-                ),
-                {"$set": {"score": {"$meta": "vectorSearchScore"}}},
-            ]
+            if self._is_autoembedding:
+                if not query.query_str:
+                    raise ValueError(
+                        "query_str is required in VectorStoreQueryMode.DEFAULT "
+                        "when auto_embedding_model is configured on the store."
+                    )
+                pipeline = [
+                    autoembedding_vector_search_stage(
+                        query=query.query_str,
+                        search_field=self._embedding_key,
+                        index_name=self._vector_index_name,
+                        model=self._query_model,
+                        limit=dense_top_k,
+                        filter=filter,
+                        oversampling_factor=self._oversampling_factor,
+                    ),
+                    {"$set": {"score": {"$meta": "vectorSearchScore"}}},
+                ]
+            else:
+                if not query.query_embedding:
+                    raise ValueError("query_embedding in VectorStoreQueryMode.DEFAULT")
+                pipeline = [
+                    vector_search_stage(
+                        query_vector=query.query_embedding,
+                        search_field=self._embedding_key,
+                        index_name=self._vector_index_name,
+                        limit=dense_top_k,
+                        filter=filter,
+                        oversampling_factor=self._oversampling_factor,
+                    ),
+                    {"$set": {"score": {"$meta": "vectorSearchScore"}}},
+                ]
 
         elif query.mode == VectorStoreQueryMode.TEXT_SEARCH:
             # Atlas Full-Text Search, potentially with filter
@@ -672,25 +719,38 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self,
         dimensions: int,
         path: str,
-        similarity: str,
+        similarity: Optional[str],
         filters: Optional[List[str]] = None,
         *,
         wait_until_complete: Optional[float] = None,
+        auto_embedding_model: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """
         Experimental Utility function to create the vector search index for this store.
 
         Args:
-            dimensions (int): Number of dimensions in embedding
-            path (str): field with vector embedding
-            similarity (str): The similarity score used for the index
+            dimensions (int): Number of dimensions in embedding. Ignored when
+                ``auto_embedding_model`` (or the store's own ``_is_autoembedding``) is set;
+                auto-embed indexes take ``-1``.
+            path (str): field with vector embedding. In auto-embed mode this is overridden
+                to the store's ``text_key`` — the raw text is the indexed field.
+            similarity (Optional[str]): The similarity score used for the index.
+                In auto-embed mode this is overridden to ``None`` (configured server-side).
             filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
             wait_until_complete (Optional[float]): If provided, number of seconds to wait
                 until search index is ready.
+            auto_embedding_model (Optional[str]): Override the store's auto-embedding
+                model for this index creation call. Defaults to the model configured on
+                the store (if any).
             kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
         """
+        model = auto_embedding_model or self._auto_embedding_model
+        if model is not None:
+            dimensions = -1
+            path = self._text_key
+            similarity = None
         return create_vector_search_index(
             self.collection,
             self._vector_index_name,
@@ -699,6 +759,7 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
             similarity,
             filters,
             wait_until_complete=wait_until_complete,
+            auto_embedding_model=model,
             **kwargs,
         )
 
@@ -725,10 +786,11 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self,
         dimensions: int,
         path: str,
-        similarity: str,
+        similarity: Optional[str],
         filters: Optional[List[str]] = None,
         *,
         wait_until_complete: Optional[float] = None,
+        auto_embedding_model: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -737,15 +799,23 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         Replace the existing index definition with the provided definition.
 
         Args:
-            dimensions (int): Number of dimensions in embedding
-            path (str): field with vector embedding
-            similarity (str): The similarity score used for the index.
+            dimensions (int): Number of dimensions in embedding.
+            path (str): field with vector embedding.
+            similarity (Optional[str]): The similarity score used for the index.
             filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
             wait_until_complete (Optional[float]): If provided, number of seconds to wait
                 until search index is ready.
+            auto_embedding_model (Optional[str]): Override the store's auto-embedding
+                model. When the effective model is set, ``dimensions``, ``path``, and
+                ``similarity`` are overridden to auto-embed values.
             kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
         """
+        model = auto_embedding_model or self._auto_embedding_model
+        if model is not None:
+            dimensions = -1
+            path = self._text_key
+            similarity = None
         return update_vector_search_index(
             self.collection,
             self._vector_index_name,
@@ -754,6 +824,7 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
             similarity,
             filters,
             wait_until_complete=wait_until_complete,
+            auto_embedding_model=model,
             **kwargs,
         )
 
@@ -788,25 +859,33 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self,
         dimensions: int,
         path: str,
-        similarity: str,
+        similarity: Optional[str],
         filters: Optional[List[str]] = None,
         *,
         wait_until_complete: Optional[float] = None,
+        auto_embedding_model: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """
         Experimental Utility function to create the vector search index for this store.
 
         Args:
-            dimensions (int): Number of dimensions in embedding
-            path (str): field with vector embedding
-            similarity (str): The similarity score used for the index
+            dimensions (int): Number of dimensions in embedding.
+            path (str): field with vector embedding.
+            similarity (Optional[str]): The similarity score used for the index.
             filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
             wait_until_complete (Optional[float]): If provided, number of seconds to wait
                 until search index is ready.
+            auto_embedding_model (Optional[str]): Override the store's auto-embedding
+                model for this index creation call.
             kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
         """
+        model = auto_embedding_model or self._auto_embedding_model
+        if model is not None:
+            dimensions = -1
+            path = self._text_key
+            similarity = None
         return await acreate_vector_search_index(
             self.async_collection,
             self._vector_index_name,
@@ -815,6 +894,7 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
             similarity,
             filters,
             wait_until_complete=wait_until_complete,
+            auto_embedding_model=model,
             **kwargs,
         )
 
@@ -841,10 +921,11 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self,
         dimensions: int,
         path: str,
-        similarity: str,
+        similarity: Optional[str],
         filters: Optional[List[str]] = None,
         *,
         wait_until_complete: Optional[float] = None,
+        auto_embedding_model: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -853,15 +934,22 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         Replace the existing index definition with the provided definition.
 
         Args:
-            dimensions (int): Number of dimensions in embedding
-            path (str): field with vector embedding
-            similarity (str): The similarity score used for the index.
+            dimensions (int): Number of dimensions in embedding.
+            path (str): field with vector embedding.
+            similarity (Optional[str]): The similarity score used for the index.
             filters (List[str]): Fields/paths to index to allow filtering in $vectorSearch
             wait_until_complete (Optional[float]): If provided, number of seconds to wait
                 until search index is ready.
+            auto_embedding_model (Optional[str]): Override the store's auto-embedding
+                model for this index update call.
             kwargs: Keyword arguments supplying any additional options to SearchIndexModel.
 
         """
+        model = auto_embedding_model or self._auto_embedding_model
+        if model is not None:
+            dimensions = -1
+            path = self._text_key
+            similarity = None
         return await aupdate_vector_search_index(
             self.async_collection,
             self._vector_index_name,
@@ -870,6 +958,7 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
             similarity,
             filters,
             wait_until_complete=wait_until_complete,
+            auto_embedding_model=model,
             **kwargs,
         )
 

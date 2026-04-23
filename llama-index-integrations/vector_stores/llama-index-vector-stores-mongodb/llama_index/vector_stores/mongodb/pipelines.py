@@ -167,6 +167,56 @@ def vector_search_stage(
     }
 
 
+def autoembedding_vector_search_stage(
+    query: str,
+    search_field: str,
+    index_name: str,
+    model: Optional[str] = None,
+    limit: int = 4,
+    filter: Optional[Dict[str, Any]] = None,
+    oversampling_factor: int = 10,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Vector Search Stage for MongoDB auto-embedding indexes.
+
+    When the target index was created with ``type: "autoEmbed"``, MongoDB generates
+    embeddings server-side at query time. The caller passes the raw query text under
+    ``query.text`` rather than a pre-computed ``queryVector``.
+
+    Args:
+        query: Raw query text. MongoDB embeds this server-side using the model bound
+            to the index (and optionally overridden per-query via ``model``).
+        search_field: Field in Collection indexed with ``type: "autoEmbed"``. This
+            field holds the raw source text for each document, not a vector.
+        index_name: Name of Atlas Vector Search Index tied to Collection.
+        model: Optional per-query override of the Voyage model to use. Must match
+            the model bound to the index; when ``None``, the index default is used.
+        limit: Number of documents to return
+        oversampling_factor: this times limit is the number of candidates
+        filter: Any MQL match expression comparing an indexed field
+
+    Returns:
+        Dictionary defining the $vectorSearch
+
+    """
+    if filter is None:
+        filter = {}
+    query_spec: Dict[str, Any] = {"text": query}
+    if model is not None:
+        query_spec["model"] = model
+    return {
+        "$vectorSearch": {
+            "index": index_name,
+            "path": search_field,
+            "query": query_spec,
+            "numCandidates": limit * oversampling_factor,
+            "limit": limit,
+            "filter": filter,
+        }
+    }
+
+
 def combine_pipelines(
     pipeline: List[Any], stage: List[Dict[str, Any]], collection_name: str
 ):
