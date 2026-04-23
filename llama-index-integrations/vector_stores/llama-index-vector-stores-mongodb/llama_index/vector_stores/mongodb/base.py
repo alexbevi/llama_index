@@ -192,7 +192,9 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
                 must have been created with ``auto_embedding_model`` set to the same
                 (or a compatible) model.
             query_model: Optional per-query Voyage model override for auto-embed
-                search. Defaults to ``auto_embedding_model`` when not provided.
+                search. Leave unset (``None``) to let the server use the model
+                bound to the index — the Voyage-4 preview does not currently
+                accept a ``model`` on ``$vectorSearch.query``.
 
         """
         super().__init__()
@@ -257,7 +259,10 @@ class MongoDBAtlasVectorSearch(BasePydanticVectorStore):
         self._is_autoembedding = auto_embedding_model is not None
         if self._is_autoembedding:
             self._auto_embedding_model = auto_embedding_model
-            self._query_model = query_model or auto_embedding_model
+            # Voyage-4 preview: query-time model is inferred from the index and
+            # the server rejects `model` on $vectorSearch.query. Only forward
+            # an explicit override; leave None otherwise.
+            self._query_model = query_model
 
         # Check if collection exists using a method that works with restricted permissions
         self._ensure_collection_exists(db_name, collection_name)
